@@ -1,0 +1,7 @@
+miniOS disk layout
+==================
+LBA 0        boot sector (MBR)
+LBA 1-4      stage 2 loader
+LBA 5-100    kernel (the shell is a program in miniFS)
+LBA 128      miniFS directory sector
+LBA 129-     miniFS file data

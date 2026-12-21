@@ -1,0 +1,169 @@
+/*
+ * shell.c —— miniOS 的命令列 Shell（在 ring 3 執行的使用者程式）
+ * ---------------------------------------------------------------------------
+ * Shell 的本質就是一個迴圈（REPL：Read-Eval-Print Loop）：
+ *   1. 印出提示字元
+ *   2. 讀取一行輸入
+ *   3. 切出「命令」和「參數」
+ *   4. 找到對應的命令並執行
+ *
+ * 所有輸入輸出都透過 ulib → 系統呼叫 → 核心完成，shell 本身碰不到任何硬體。
+ */
+#include "ulib.h"
+
+#define LINE_MAX  128
+#define TIMER_HZ  100       /* 與 kernel/timer.h 一致 */
+#define PAGE_SIZE 4096
+
+/* ----------------------------------------------------------------------------
+ * 讀取一行：自己處理退格鍵，並把輸入的字元回顯（echo）到螢幕
+ * ------------------------------------------------------------------------- */
+static void read_line(char *buf, int max)
+{
+    int len = 0;
+    for (;;) {
+        char c = getchar();
+        if (c == '\n') {
+            putchar('\n');
+            break;
+        } else if (c == '\b') {
+            if (len > 0) {          /* 只能刪掉自己輸入的字，不能刪掉提示字元 */
+                len--;
+                putchar('\b');
+            }
+        } else if (c >= ' ' && c <= '~' && len < max - 1) {   /* 可顯示字元 */
+            buf[len++] = c;
+            putchar(c);
+        }
+    }
+    buf[len] = '\0';
+}
+
+/* ----------------------------------------------------------------------------
+ * 內建命令
+ * 每個命令都是 void cmd_xxx(const char *args)，args 是命令名稱後面的字串
+ * ------------------------------------------------------------------------- */
+static void cmd_help(const char *args);
+
+static void cmd_echo(const char *args)
+{
+    printf("%s\n", args);
+}
+
+static void cmd_clear(const char *args)
+{
+    (void)args;
+    clear();
+}
+
+static void cmd_uptime(const char *args)
+{
+    (void)args;
+    uint64_t ticks = uptime_ticks();
+    uint64_t seconds = ticks / TIMER_HZ;
+    printf("up %lu min %lu s  (%lu ticks)\n", seconds / 60, seconds % 60, ticks);
+}
+
+static void cmd_mem(const char *args)
+{
+    (void)args;
+    uint64_t pages = free_pages();
+    printf("free physical memory: %lu pages (%lu KB)\n", pages, pages * PAGE_SIZE / 1024);
+}
+
+static void cmd_reboot(const char *args)
+{
+    (void)args;
+    puts("rebooting...\n");
+    reboot();
+}
+
+/* 故意存取核心記憶體：示範核心的保護機制，shell 會被終止並重新啟動 */
+static void cmd_crash(const char *args)
+{
+    (void)args;
+    puts("writing to kernel memory at 0x10000...\n");
+    *(volatile int *)0x10000 = 0;
+}
+
+static void cmd_exit(const char *args)
+{
+    (void)args;
+    puts("bye!\n");
+    exit(0);
+}
+
+/* 命令表：新增命令只要在這裡加一行 */
+struct command {
+    const char *name;
+    void (*func)(const char *args);
+    const char *help;
+};
+
+static const struct command commands[] = {
+    { "help",   cmd_help,   "show this help" },
+    { "echo",   cmd_echo,   "print the arguments" },
+    { "clear",  cmd_clear,  "clear the screen" },
+    { "uptime", cmd_uptime, "show time since boot" },
+    { "mem",    cmd_mem,    "show free physical memory" },
+    { "crash",  cmd_crash,  "touch kernel memory (kernel will kill the shell)" },
+    { "exit",   cmd_exit,   "exit the shell (kernel will restart it)" },
+    { "reboot", cmd_reboot, "reboot the computer" },
+};
+
+#define NUM_COMMANDS (sizeof(commands) / sizeof(commands[0]))
+
+static void cmd_help(const char *args)
+{
+    (void)args;
+    puts("Available commands:\n");
+    for (size_t i = 0; i < NUM_COMMANDS; i++) {
+        printf("  %s", commands[i].name);
+        for (size_t pad = strlen(commands[i].name); pad < 8; pad++)   /* 對齊 */
+            putchar(' ');
+        printf("- %s\n", commands[i].help);
+    }
+}
+
+/* ----------------------------------------------------------------------------
+ * 解析並執行一行命令
+ * ------------------------------------------------------------------------- */
+static void execute(char *line)
+{
+    /* 跳過開頭的空白 */
+    while (*line == ' ')
+        line++;
+    if (*line == '\0')
+        return;
+
+    /* 切出命令名稱：把第一個空白改成 '\0'，後面就是參數 */
+    char *args = line;
+    while (*args && *args != ' ')
+        args++;
+    if (*args) {
+        *args++ = '\0';
+        while (*args == ' ')
+            args++;
+    }
+
+    for (size_t i = 0; i < NUM_COMMANDS; i++) {
+        if (strcmp(line, commands[i].name) == 0) {
+            commands[i].func(args);
+            return;
+        }
+    }
+    printf("%s: command not found (try 'help')\n", line);
+}
+
+int main(void)
+{
+    char line[LINE_MAX];
+
+    puts("Welcome to miniOS shell! Type 'help' for a list of commands.\n");
+    for (;;) {
+        puts("miniOS> ");
+        read_line(line, LINE_MAX);
+        execute(line);
+    }
+    return 0;
+}

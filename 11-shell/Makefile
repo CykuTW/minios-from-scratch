@@ -1,0 +1,119 @@
+# =============================================================================
+# Makefile（第 11 章：組合語言開機程式 + C 語言核心 + 使用者程式 shell）
+#   make            建置磁碟映像檔 build/os.img
+#   make run        用 QEMU（圖形視窗）開機
+#   make run-curses 用 QEMU 在終端機內開機（離開：按 Esc 再按 2，輸入 quit）
+#   make debug      啟動 QEMU 並等待 GDB 連線（另開終端機執行 make gdb）
+#   make clean      清除建置結果
+# =============================================================================
+
+BUILD  := build
+QEMU   := qemu-system-x86_64
+QFLAGS := -m 128M -drive format=raw,file=$(BUILD)/os.img
+
+# 必須與 boot/boot.asm 的 KERNEL_SECTORS 一致
+KERNEL_SECTORS := 96
+
+CC := gcc
+LD := ld
+
+# 編譯核心用的參數（每一個都很重要）：
+#   -ffreestanding          獨立環境：沒有標準函式庫，main 也不是程式進入點
+#   -fno-pic -fno-pie       產生固定位址的程式碼（我們自己決定核心在 0x10000）
+#   -mno-red-zone           停用 red zone：中斷發生時 CPU 會直接把資料推到堆疊上，
+#                           會蓋掉 red zone（堆疊指標下方 128 bytes 的暫存區）
+#   -mgeneral-regs-only     不使用 SSE/浮點暫存器（我們沒有初始化它們，也不想在
+#                           中斷時保存它們）
+#   -fno-stack-protector    堆疊保護需要 libc 的支援
+#   -fno-asynchronous-unwind-tables  不產生例外展開表（.eh_frame），縮小體積
+CFLAGS := -m64 -std=gnu11 -O2 -Wall -Wextra \
+          -ffreestanding -fno-pic -fno-pie -mno-red-zone -mgeneral-regs-only \
+          -fno-stack-protector -fno-asynchronous-unwind-tables -g
+LDFLAGS := -nostdlib -static -T kernel/linker.ld -z max-page-size=0x1000 --no-warn-rwx-segments
+
+C_SRCS   := $(wildcard kernel/*.c)
+ASM_SRCS := $(wildcard kernel/*.asm)
+OBJS     := $(patsubst kernel/%.c,$(BUILD)/kernel/%.o,$(C_SRCS)) \
+            $(patsubst kernel/%.asm,$(BUILD)/kernel/%.asm.o,$(ASM_SRCS))
+
+all: $(BUILD)/os.img
+
+# ---- 開機程式（純二進位）-----------------------------------------------------
+$(BUILD)/boot.bin: boot/boot.asm
+	@mkdir -p $(@D)
+	nasm -f bin $< -o $@
+
+$(BUILD)/loader.bin: boot/loader.asm
+	@mkdir -p $(@D)
+	nasm -f bin $< -o $@
+
+# ---- 核心 --------------------------------------------------------------------
+$(BUILD)/kernel/%.o: kernel/%.c $(wildcard kernel/*.h)
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/kernel/%.asm.o: kernel/%.asm
+	@mkdir -p $(@D)
+	nasm -f elf64 $< -o $@
+
+# 先連結成 ELF（保留符號，方便 GDB 除錯），再轉成純二進位給 MBR 載入
+$(BUILD)/kernel.elf: $(OBJS) kernel/linker.ld
+	$(LD) $(LDFLAGS) -o $@ $(OBJS)
+
+$(BUILD)/kernel.bin: $(BUILD)/kernel.elf
+	objcopy -O binary $< $@
+	@size=$$(stat -c %s $@); max=$$(( $(KERNEL_SECTORS) * 512 )); \
+	 echo "kernel.bin: $$size / $$max bytes"; \
+	 if [ $$size -gt $$max ]; then echo "ERROR: kernel too large"; exit 1; fi
+
+# ---- 使用者程式 shell（第 11 章）---------------------------------------------
+# 和核心一樣是獨立環境的 C 程式，但連結到使用者空間 0x40000000，
+# 轉成純二進位後由 kernel/user_program.asm 用 incbin 嵌入核心。
+USER_C_SRCS := $(wildcard user/*.c)
+USER_OBJS   := $(BUILD)/user/crt0.asm.o \
+               $(patsubst user/%.c,$(BUILD)/user/%.o,$(USER_C_SRCS))
+
+$(BUILD)/user/%.o: user/%.c user/ulib.h
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/user/%.asm.o: user/%.asm
+	@mkdir -p $(@D)
+	nasm -f elf64 $< -o $@
+
+$(BUILD)/user/shell.elf: $(USER_OBJS) user/linker.ld
+	$(LD) -nostdlib -static -T user/linker.ld -z max-page-size=0x1000 --no-warn-rwx-segments -o $@ $(USER_OBJS)
+
+$(BUILD)/user/shell.bin: $(BUILD)/user/shell.elf
+	objcopy -O binary $< $@
+
+$(BUILD)/kernel/user_program.asm.o: $(BUILD)/user/shell.bin
+
+# ---- 磁碟映像檔：boot(LBA 0) + loader(LBA 1~4) + kernel(LBA 5~) ---------------
+# 最後補 0 到固定大小，確保 MBR 讀取 KERNEL_SECTORS 個磁區時不會讀超過檔尾
+$(BUILD)/os.img: $(BUILD)/boot.bin $(BUILD)/loader.bin $(BUILD)/kernel.bin
+	cat $^ > $@
+	truncate -s $$(( (5 + $(KERNEL_SECTORS)) * 512 )) $@
+
+# 沒有圖形環境（例如 SSH 連線、純文字終端機）時，自動改用終端機文字畫面
+# curses 模式下按 Esc 再按 2 進入 QEMU 監控台，輸入 quit 離開
+ifeq ($(DISPLAY)$(WAYLAND_DISPLAY),)
+QDISPLAY := -display curses
+endif
+
+run: all
+	$(QEMU) $(QFLAGS) $(QDISPLAY)
+
+run-curses: all
+	$(QEMU) $(QFLAGS) -display curses
+
+debug: all
+	$(QEMU) $(QFLAGS) -s -S
+
+gdb:
+	gdb $(BUILD)/kernel.elf -ex "target remote :1234" -ex "break kmain" -ex "continue"
+
+clean:
+	rm -rf $(BUILD)
+
+.PHONY: all run run-curses debug gdb clean

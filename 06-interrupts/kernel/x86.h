@@ -1,0 +1,46 @@
+/*
+ * x86.h —— 包裝少數需要直接用組合語言的 CPU 指令
+ * ---------------------------------------------------------------------------
+ * C 語言沒有對應的語法可以做 I/O port 存取或停機，所以用 GCC 的
+ * inline assembly（__asm__）包成小函式。
+ */
+#ifndef X86_H
+#define X86_H
+
+#include <stdint.h>
+
+/* 寫一個 byte 到 I/O port（x86 的周邊裝置有獨立的 I/O 位址空間，0 ~ 0xFFFF） */
+static inline void outb(uint16_t port, uint8_t value)
+{
+    __asm__ volatile("outb %0, %1" : : "a"(value), "Nd"(port));
+}
+
+/* 從 I/O port 讀一個 byte */
+static inline uint8_t inb(uint16_t port)
+{
+    uint8_t value;
+    __asm__ volatile("inb %1, %0" : "=a"(value) : "Nd"(port));
+    return value;
+}
+
+/* 讓 CPU 休眠直到下一個中斷 */
+static inline void hlt(void)
+{
+    __asm__ volatile("hlt");
+}
+
+/* 關閉中斷 */
+static inline void cli(void)
+{
+    __asm__ volatile("cli");
+}
+
+/* 讀取 CR2：發生分頁錯誤（Page Fault）時，CPU 會把出錯的位址放在 CR2 */
+static inline uint64_t read_cr2(void)
+{
+    uint64_t value;
+    __asm__ volatile("mov %%cr2, %0" : "=r"(value));
+    return value;
+}
+
+#endif

@@ -1,0 +1,1 @@
+Hello from disk sector 128! (read by the kernel ATA driver)
